@@ -11,7 +11,7 @@ int main()
 {
    cuda::Mat cornell_box_scale(1.0f);
    const std::string sample_directory_path = std::string(CMAKE_SOURCE_DIR) + "/samples";
-   const std::vector<std::tuple<std::string, std::string, cuda::Mat>> objects = {
+   const std::vector objects = {
       std::make_tuple(
          std::string(sample_directory_path + "/CornellBox/floor.obj"),
          std::string(sample_directory_path + "/CornellBox/floor.mtl"),
@@ -54,7 +54,7 @@ int main()
       )
    };
 
-   const std::vector<std::tuple<std::string, std::string, cuda::Mat>> lights = {
+   const std::vector lights = {
       std::make_tuple(
          std::string(sample_directory_path + "/CornellBox/light_ceiling.obj"),
          std::string(sample_directory_path + "/CornellBox/light_ceiling.mtl"),

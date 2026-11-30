@@ -1,10 +1,20 @@
 #include "cuda/photon_map.cuh"
+#include <cassert>
+#include <chrono>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <limits>
+#include <random>
+#include <regex>
+#include <curand_kernel.h>
+#include <math_constants.h>
+#include <FreeImage.h>
 
-#ifdef USE_CUDA
 namespace cuda
 {
    __host__ __device__ __forceinline__
-   Mat inverse(const Mat& m)
+   static Mat inverse(const Mat& m)
    {
       const float coef00 = m.c2.z * m.c3.w - m.c3.z * m.c2.w;
       const float coef02 = m.c1.z * m.c3.w - m.c3.z * m.c1.w;
@@ -59,7 +69,7 @@ namespace cuda
    }
 
    __host__ __device__ __forceinline__
-   Mat transpose(const Mat& m)
+   static Mat transpose(const Mat& m)
    {
       Mat t;
       t.c0.x = m.c0.x;
@@ -85,7 +95,7 @@ namespace cuda
    }
 
    __host__ __device__ __forceinline__
-   float3 transform(const Mat& m, const float3& v)
+   static float3 transform(const Mat& m, const float3& v)
    {
       return make_float3(
          m.c0.x * v.x + m.c1.x * v.y + m.c2.x * v.z + m.c3.x,
@@ -95,13 +105,13 @@ namespace cuda
    }
 
    __host__ __device__ __forceinline__
-   Mat getVectorTransform(const Mat& m)
+   static Mat getVectorTransform(const Mat& m)
    {
       return transpose( inverse( m ) );
    }
 
    __host__ __device__ __forceinline__
-   float3 transformVector(const Mat& m, const float3& v)
+   static float3 transformVector(const Mat& m, const float3& v)
    {
       return make_float3(
          m.c0.x * v.x + m.c1.x * v.y + m.c2.x * v.z,
@@ -111,7 +121,7 @@ namespace cuda
    }
 
    __device__ __forceinline__
-   float getRandomValue(curandState* state, float a, float b)
+   static float getRandomValue(curandState* state, float a, float b)
    {
       float r = curand_uniform( state );
       r = r * (b - a) + a;
@@ -120,7 +130,7 @@ namespace cuda
 
    // this hemisphere is towards the y-axis, and its lower plane is the xz-plane.
    __device__
-   float3 getRandomPointInUnitHemisphere(curandState* state)
+   static float3 getRandomPointInUnitHemisphere(curandState* state)
    {
       const float phi = 2.0f * CUDART_PI_F * getRandomValue( state, 0.0f, 1.0f ); // [0, 2pi]
       const float theta = acos( getRandomValue( state, -1.0f, 1.0f ) ) * 0.5f; // [0, pi/2]
@@ -129,7 +139,7 @@ namespace cuda
    }
 
    __device__
-   float3 getSamplePointAroundAxis(const float3& v, curandState* state)
+   static float3 getSamplePointAroundAxis(const float3& v, curandState* state)
    {
       const float3 u = abs( v.y ) < 0.9f ?
          normalize( cross( v, make_float3( 0.0f, 1.0f, 0.0f ) ) ) :
@@ -144,32 +154,40 @@ namespace cuda
    }
 
    __device__
-   float3 getSampleRayFromLight(
+   static float3 getSamplePointOnLight(curandState* state, const AreaLight& light)
+   {
+      float a = getRandomValue( state, 0.0f, 1.0f );
+      float b = getRandomValue( state, 0.0f, 1.0f );
+      if (a + b > 1.0f) {
+         a = 1.0f - a;
+         b = 1.0f - b;
+      }
+      const float3 p = (1.0f - a - b) * light.Vertex0 + a * light.Vertex1 + b * light.Vertex2;
+      return transform( light.ToWorld, p );
+   }
+
+   __device__
+   static float3 getSampleRayFromLight(
       float3& ray_origin,
       float3& ray_direction,
       curandState* state,
       const AreaLight* lights,
-      int light_index
+      int light_num
    )
    {
-      const float3 v0 = lights[light_index].Vertex0;
-      const float3 v1 = lights[light_index].Vertex1;
-      const float3 v2 = lights[light_index].Vertex2;
-      const float a = getRandomValue( state, 0.0f, 1.0f );
-      const float b = getRandomValue( state, 0.0f, 1.0f );
-      ray_origin = (1.0f - a - b) * v0 + a * v1 + b * v2;
-      ray_origin = transform( lights[light_index].ToWorld, ray_origin );
+      const int light_index = min( static_cast<int>(getRandomValue( state, 0.0f, 1.0f ) * light_num), light_num - 1 );
+      const AreaLight& light = lights[light_index];
+      ray_origin = getSamplePointOnLight( state, light );
 
-      const float3 normal = lights[light_index].Normal;
-      ray_direction = getSamplePointAroundAxis( normal, state );
-      const Mat n = getVectorTransform( lights[light_index].ToWorld );
+      ray_direction = getSamplePointAroundAxis( light.Normal, state );
+      const Mat n = getVectorTransform( light.ToWorld );
       ray_direction = normalize( transformVector( n, ray_direction ) );
       ray_origin += RayEpsilon * ray_direction;
-      return lights[light_index].Emission;
+      return light.Emission * (CUDART_PI_F * light.Area * static_cast<float>(light_num));
    }
 
    __device__
-   bool intersectWithBox(const float3& ray_origin, const float3& ray_direction, const Box& box)
+   static bool intersectWithBox(const float3& ray_origin, const float3& ray_direction, const Box& box)
    {
       float exit = CUDART_INF_F;
       float enter = -CUDART_INF_F;
@@ -211,7 +229,7 @@ namespace cuda
    }
 
    __device__
-   bool intersectWithTriangle(
+   static bool intersectWithTriangle(
       float3& tuv,
       const float3& ray_origin,
       const float3& ray_direction,
@@ -243,7 +261,7 @@ namespace cuda
    }
 
    __device__
-   bool findIntersection(
+   static bool findIntersection(
       IntersectionInfo& intersection,
       const Box* world_bounds,
       const Mat* to_worlds,
@@ -293,16 +311,28 @@ namespace cuda
    }
 
    __device__
-   float getSchlickApproximation(float cos_theta, float n1, float n2)
+   static float getFresnelReflectance(const float3& ray_direction, const float3& normal, float refractive_index)
    {
+      float cos_i = dot( -ray_direction, normal );
+      float n1 = 1.0f, n2 = refractive_index;
+      if (cos_i < 0.0f) {
+         n1 = refractive_index;
+         n2 = 1.0f;
+         cos_i = -cos_i;
+      }
+      const float eta = n1 / n2;
+      const float sin2_t = eta * eta * (1.0f - cos_i * cos_i);
+      if (sin2_t >= 1.0f) return 1.0f;
+
+      const float cos_t = sqrt( 1.0f - sin2_t );
       const float r0 = (n1 - n2) * (n1 - n2) / ((n1 + n2) * (n1 + n2));
-      const float x = 1.0f - abs( cos_theta );
+      const float x = 1.0f - (n1 > n2 ? cos_t : cos_i);
       const float x2 = x * x;
       return r0 + (1.0f - r0) * x2 * x2 * x;
    }
 
    __device__
-   float3 getRefractiveDirection(
+   static float3 getRefractiveDirection(
       const float3& ray_direction,
       const float3& normal,
       float in_refractive_index,
@@ -329,14 +359,15 @@ namespace cuda
 
    __device__ int emitted_photon_num;
 
-   __device__ __forceinline__ float max3(float3 a)
+   __device__ __forceinline__
+   static float max3(float3 a)
    {
       return max( a.x, max( a.y, a.z ) );
    }
 
    template<bool caustics = false>
    __global__
-   void cuCreatePhotonMap(
+   static void cuCreatePhotonMap(
       Photon* photons,
       const AreaLight* lights,
       const Material* materials,
@@ -353,7 +384,7 @@ namespace cuda
       uint seed
    )
    {
-      int generated_num = 0, light_index = 0;
+      int generated_num = 0;
       const auto step = static_cast<int>(blockDim.x * gridDim.x);
       const int photons_to_generate = divideUp( size, step );
       const auto index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x) * photons_to_generate;
@@ -362,11 +393,8 @@ namespace cuda
       curand_init( seed, index, 0, &state );
 
       while (index + generated_num < size) {
-         if (light_index >= light_num) light_index = 0;
-
-         float in_refractive_index = 1.0f;
          float3 ray_origin, ray_direction;
-         float3 power = getSampleRayFromLight( ray_origin, ray_direction, &state, lights, light_index );
+         float3 power = getSampleRayFromLight( ray_origin, ray_direction, &state, lights, light_num );
          atomicAdd( &emitted_photon_num, 1 );
          for (int i = 0; i < MaxDepth; ++i) {
             IntersectionInfo intersection;
@@ -388,60 +416,58 @@ namespace cuda
 
             float fresnel = 1.0f;
             if (m.useRefractionRay()) {
-               fresnel = getSchlickApproximation(
-                  dot( -ray_direction, intersection.ShadingNormal ), in_refractive_index, m.RefractiveIndex
-               );
+               fresnel = getFresnelReflectance( ray_direction, intersection.ShadingNormal, m.RefractiveIndex );
             }
             const float max_power = max3( power );
-            const float diffuse_probability = caustics ? 0.0f : max3( m.Diffuse * power ) / max_power;
-            const float specular_probability = m.useReflectionRay() ?
+            float diffuse_probability = !caustics && m.useDiffuse() ? max3( m.Diffuse * power ) / max_power : 0.0f;
+            float specular_probability = m.useReflectionRay() ?
                fresnel * max3( m.Specular * power ) / max_power : 0.0f;
-            const float refractive_probability = m.useRefractionRay() ?
+            float refractive_probability = m.useRefractionRay() ?
                (1.0f - fresnel) * max3( m.Transmission * power ) / max_power : 0.0f;
             const float terminate_probability = max3( m.Emission ) + 0.005f;
             const float probability_sum =
                diffuse_probability + specular_probability + refractive_probability + terminate_probability;
-            float r = getRandomValue( &state, 0.0f, 1.0f );
-            if (probability_sum > 1.0f) r *= probability_sum;
+            if (probability_sum > 1.0f) {
+               diffuse_probability /= probability_sum;
+               specular_probability /= probability_sum;
+               refractive_probability /= probability_sum;
+            }
+            const float r = getRandomValue( &state, 0.0f, 1.0f );
 
             float3 outgoing;
             if (r < diffuse_probability) {
                outgoing = getSamplePointAroundAxis( intersection.ShadingNormal, &state );
-               power *= m.Diffuse;
+               power *= m.Diffuse / diffuse_probability;
             }
             else if (r < diffuse_probability + refractive_probability) {
-               outgoing = getRefractiveDirection(
-                  ray_direction, intersection.ShadingNormal, in_refractive_index, m.RefractiveIndex
-               );
-               power *= (1.0f - fresnel) * m.Transmission;
+               outgoing = getRefractiveDirection( ray_direction, intersection.ShadingNormal, 1.0f, m.RefractiveIndex );
+               power *= (1.0f - fresnel) * m.Transmission / refractive_probability;
             }
             else if (r < diffuse_probability + specular_probability + refractive_probability) {
                outgoing = reflect( ray_direction, intersection.ShadingNormal );
-               power *= fresnel * m.Specular;
+               power *= fresnel * m.Specular / specular_probability;
             }
             else break;
 
             ray_direction = outgoing;
-            ray_origin = intersection.Position;
-            in_refractive_index = m.RefractiveIndex;
+            ray_origin = intersection.Position + RayEpsilon * ray_direction;
          }
-         light_index++;
       }
    }
 
    __global__
-   void cuScalePower(Photon* photons, float total_light_power, int size)
+   static void cuScalePower(Photon* photons, int size)
    {
       const auto index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
       const auto step = static_cast<int>(blockDim.x * gridDim.x);
-      const auto scale = total_light_power / static_cast<float>(emitted_photon_num);
+      const auto scale = 1.0f / static_cast<float>(emitted_photon_num);
       for (int i = index; i < size; i += step) {
          photons[i].Power *= scale;
       }
    }
 
    __global__
-   void cuPrepareKdtree(float* coordinates, const Photon* photons, int size)
+   static void cuPrepareKdtree(float* coordinates, const Photon* photons, int size)
    {
       const auto index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
       const auto step = static_cast<int>(blockDim.x * gridDim.x);
@@ -453,7 +479,7 @@ namespace cuda
    }
 
    __device__
-   void findNearestNeighbor(
+   static void findNearestNeighbor(
       int& found_index,
       float& found_distance,
       const KdtreeNode* root,
@@ -533,7 +559,7 @@ namespace cuda
    }
 
    __device__
-   float push(int found_index[], float found_distance[], int node_index, float squared_distance)
+   static float push(int found_index[], float found_distance[], int node_index, float squared_distance)
    {
       int n = node_index;
       float d = squared_distance;
@@ -557,7 +583,7 @@ namespace cuda
    }
 
    __device__
-   void findNearestNeighbors(
+   static void findNearestNeighbors(
       int found_index[],
       float found_distance[],
       const KdtreeNode* root,
@@ -635,7 +661,7 @@ namespace cuda
    }
 
    __global__
-   void cuVisualizePhotonMap(
+   static void cuVisualizePhotonMap(
       uint8_t* image_buffer,
       const Photon* photons,
       const KdtreeNode* root,
@@ -646,12 +672,11 @@ namespace cuda
       const int* indices,
       const int* vertex_sizes,
       const int* index_sizes,
-      Mat inverse_view,
+      const Mat& inverse_view,
       int root_node,
       int width,
       int height,
       int object_num,
-      int emitted_num,
       int size
    )
    {
@@ -692,42 +717,18 @@ namespace cuda
       else image_buffer[k] = image_buffer[k + 1] = image_buffer[k + 2] = 0;
    }
 
-   __global__
-   void cuVisualizeAllPhotons(
-      uint8_t* image_buffer,
-      const Photon* photons,
-      Mat view,
-      int width,
-      int height,
-      int size
-   )
-   {
-      const auto index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-      const auto step = static_cast<int>(blockDim.x * gridDim.x);
-      const auto w = static_cast<float>(width);
-      const auto h = static_cast<float>(height);
-      for (int i = index; i < size; i += step) {
-         const float3 p = transform( view, photons[i].Position );
-         const float u = p.x / -p.z;
-         const float v = p.y / -p.z;
-         const auto x = static_cast<int>((u * h + w) * 0.5f);
-         const auto y = static_cast<int>((v * h + h) * 0.5f);
-         if (0 <= x && x < width && 0 <= y && y < height) {
-            const int k = (y * width + x) * 3;
-            image_buffer[k] = image_buffer[k + 1] = image_buffer[k + 2] = 255;
-         }
-      }
-   }
-
    __device__
-   bool hitLight(
-      float3& color,
+   static bool hitLight(
+      float3& emission,
+      float& distance,
       const float3& ray_origin,
       const float3& ray_direction,
       const AreaLight* lights,
       int light_num
    )
    {
+      bool hit = false;
+      distance = CUDART_INF_F;
       for (int i = 0; i < light_num; ++i) {
          float3 tuv;
          const float3 v0 = lights[i].Vertex0;
@@ -736,16 +737,70 @@ namespace cuda
          const float3 p0 = transform( lights[i].ToWorld, v0 );
          const float3 p1 = transform( lights[i].ToWorld, v1 );
          const float3 p2 = transform( lights[i].ToWorld, v2 );
-         if (intersectWithTriangle( tuv, ray_origin, ray_direction, p0, p1, p2 )) {
-            color = lights[i].Color;
-            return true;
+         if (intersectWithTriangle( tuv, ray_origin, ray_direction, p0, p1, p2 ) && tuv.x < distance) {
+            emission = lights[i].Emission;
+            distance = tuv.x;
+            hit = true;
          }
+      }
+      return hit;
+   }
+
+   __device__
+   static bool lightIsNearest(
+      float3& emission,
+      const float3& ray_origin,
+      const float3& ray_direction,
+      bool object_hit,
+      const IntersectionInfo& intersection,
+      const AreaLight* lights,
+      int light_num
+   )
+   {
+      float light_distance;
+      if (!hitLight( emission, light_distance, ray_origin, ray_direction, lights, light_num )) return false;
+      return !object_hit || light_distance < length( intersection.Position - ray_origin );
+   }
+
+   __device__
+   static bool scatterSpecular(
+      float3& weight,
+      float3& ray_direction,
+      const IntersectionInfo& intersection,
+      const Material& m,
+      curandState* state
+   )
+   {
+      float fresnel = 1.0f;
+      if (m.useRefractionRay()) {
+         fresnel = getFresnelReflectance( ray_direction, intersection.ShadingNormal, m.RefractiveIndex );
+      }
+
+      float specular_probability = m.useReflectionRay() ? fresnel * max3( m.Specular ) : 0.0f;
+      float refractive_probability = m.useRefractionRay() ? (1.0f - fresnel) * max3( m.Transmission ) : 0.0f;
+      const float terminate_probability = max3( m.Emission ) + 0.005f;
+      const float probability_sum = specular_probability + refractive_probability + terminate_probability;
+      if (probability_sum > 1.0f) {
+         specular_probability /= probability_sum;
+         refractive_probability /= probability_sum;
+      }
+
+      const float r = getRandomValue( state, 0.0f, 1.0f );
+      if (r < refractive_probability) {
+         weight *= (1.0f - fresnel) * m.Transmission / refractive_probability;
+         ray_direction = getRefractiveDirection( ray_direction, intersection.ShadingNormal, 1.0f, m.RefractiveIndex );
+         return true;
+      }
+      if (r < refractive_probability + specular_probability) {
+         weight *= fresnel * m.Specular / specular_probability;
+         ray_direction = reflect( ray_direction, intersection.ShadingNormal );
+         return true;
       }
       return false;
    }
 
    __device__
-   float3 computeRadianceWithPhotonMap(
+   static float3 computeRadianceWithPhotonMap(
       const IntersectionInfo& intersection,
       const KdtreeNode* root,
       const Photon* photons,
@@ -776,24 +831,26 @@ namespace cuda
       const float max_distance = k < 0 ? 0.0f : squared_distances[k];
       const float v_dot_n = dot( -ray_direction, intersection.ShadingNormal );
       const float3 outgoing = reflect( ray_direction, intersection.ShadingNormal );
-      for (int i = 0; i < k; ++i) {
+      if (k < 0 || max_distance <= 0.0f) return radiance;
+
+      for (int i = 0; i <= k; ++i) {
          const float n = dot( photons[indices[i]].IncomingDirection, intersection.ShadingNormal );
          if (v_dot_n * n < 0.0f) continue;
 
          float3 color = make_float3( 0.0f, 0.0f, 0.0f );
-         if (m.useDiffuse()) color += abs( n ) * m.Diffuse;
+         if (m.useDiffuse()) color += m.Diffuse / CUDART_PI_F;
          if (m.useSpecular()) {
             const float d = max( dot( outgoing, photons[indices[i]].IncomingDirection ), 0.0f );
             color += pow( d, m.SpecularExponent ) * m.Specular;
          }
          radiance += photons[indices[i]].Power * color;
       }
-      if (max_distance >= 0.0f) radiance /= CUDART_PI_F * max_distance;
+      radiance /= CUDART_PI_F * max_distance;
       return radiance;
    }
 
    __device__
-   float3 computeDirectIllumination(
+   static float3 computeDirectIllumination(
       const IntersectionInfo& intersection,
       const AreaLight* lights,
       const Material* materials,
@@ -816,17 +873,10 @@ namespace cuda
 
       const float v_dot_n = dot( -ray_direction, intersection.ShadingNormal );
       for (int i = 0; i < light_num; ++i) {
-         const float3 v0 = lights[i].Vertex0;
-         const float3 v1 = lights[i].Vertex1;
-         const float3 v2 = lights[i].Vertex2;
-         const float a = getRandomValue( state, 0.0f, 1.0f );
-         const float b = getRandomValue( state, 0.0f, 1.0f );
-         float3 light_position = (1.0f - a - b) * v0 + a * v1 + b * v2;
-         light_position = transform( lights[i].ToWorld, light_position );
+         const float3 light_position = getSamplePointOnLight( state, lights[i] );
 
          const float3 light_vector = light_position - intersection.Position;
          const float squared_distance = dot( light_vector, light_vector );
-         const float distance = sqrt( squared_distance );
          const float3 l = normalize( light_vector );
          const float diffuse_intensity = dot( l, intersection.ShadingNormal );
          if (v_dot_n * diffuse_intensity < 0.0f) continue;
@@ -840,22 +890,21 @@ namespace cuda
          );
          if (!intersect ||
              abs( length( shadow_intersection.Position - origin ) - length_to_light ) < RayEpsilon) {
-            const float attenuation = min( max( LightFalloffRadiusSquared / squared_distance, 0.0f ), 1.0f );
             const float3 light_normal =
                normalize( transformVector( getVectorTransform( lights[i].ToWorld ), lights[i].Normal ) );
-            const float3 light_intensity = attenuation * lights[i].Color * max( dot( -l, light_normal ), 0.0f );
-            radiance += light_intensity * abs( diffuse_intensity ) * m.Diffuse / CUDART_PI_F;
+            const float geometry =
+               abs( diffuse_intensity ) * max( dot( -l, light_normal ), 0.0f ) * lights[i].Area / squared_distance;
+            radiance += lights[i].Emission * m.Diffuse / CUDART_PI_F * geometry;
          }
       }
       return radiance + m.Emission;
    }
 
    __device__
-   float3 computeIndirectIllumination(
+   static float3 computeIndirectIllumination(
       const IntersectionInfo& intersection,
       const KdtreeNode* root,
       const Photon* photons,
-      const AreaLight* lights,
       const Material* materials,
       const Box* world_bounds,
       const Mat* to_worlds,
@@ -866,7 +915,6 @@ namespace cuda
       const int* index_sizes,
       curandState* state,
       int root_node,
-      int light_num,
       int object_num,
       int size
    )
@@ -875,7 +923,6 @@ namespace cuda
       float3 radiance = make_float3( 0.0f, 0.0f, 0.0f );
       float3 ray_direction = getSamplePointAroundAxis( intersection.ShadingNormal, state );
       float3 ray_origin = intersection.Position + RayEpsilon * ray_direction;
-      float in_refractive_index = materials[intersection.ObjectIndex].RefractiveIndex;
       for (int i = 0; i < MaxDepth; ++i) {
          IntersectionInfo next_intersection;
          if (!findIntersection(
@@ -883,52 +930,21 @@ namespace cuda
             ray_origin, ray_direction, object_num
          )) break;
 
-         float3 light_color = make_float3( 0.0f, 0.0f, 0.0f );
-         if (hitLight( light_color, ray_origin, ray_direction, lights, light_num )) radiance += light_color * weight;
-
-         float fresnel = 1.0f;
          const Material& m = materials[next_intersection.ObjectIndex];
-         if (m.useRefractionRay()) {
-            fresnel = getSchlickApproximation(
-               dot( -ray_direction, next_intersection.ShadingNormal ), in_refractive_index, m.RefractiveIndex
-            );
-         }
-
-         const float diffuse_probability = max3( m.Diffuse );
-         const float specular_probability = m.useReflectionRay() ? fresnel * max3( m.Specular ) : 0.0f;
-         const float refractive_probability = m.useRefractionRay() ? (1.0f - fresnel) * max3( m.Transmission ) : 0.0f;
-         const float terminate_probability = max3( m.Emission ) + 0.005f;
-         const float probability_sum =
-            diffuse_probability + specular_probability + refractive_probability + terminate_probability;
-         float r = getRandomValue( state, 0.0f, 1.0f );
-         if (probability_sum > 1.0f) r *= probability_sum;
-
-         if (r < diffuse_probability) {
+         if (m.useDiffuse()) {
             radiance += computeRadianceWithPhotonMap(
                next_intersection, root, photons, materials, ray_direction, root_node, size
             ) * weight;
             break;
          }
-         else if (r < diffuse_probability + refractive_probability) {
-            weight *= (1.0f - fresnel) * m.Transmission;
-            ray_direction = getRefractiveDirection(
-               ray_direction, next_intersection.ShadingNormal, in_refractive_index, m.RefractiveIndex
-            );
-         }
-         else if (r < diffuse_probability + specular_probability + refractive_probability) {
-            weight *= fresnel * m.Specular;
-            ray_direction = reflect( ray_direction, next_intersection.ShadingNormal );
-         }
-         else break;
-
+         if (!scatterSpecular( weight, ray_direction, next_intersection, m, state )) break;
          ray_origin = next_intersection.Position + RayEpsilon * ray_direction;
-         in_refractive_index = m.RefractiveIndex;
       }
       return radiance;
    }
 
    __device__
-   float3 trace(
+   static float3 trace(
       const IntersectionInfo& intersection,
       const KdtreeNode* global_root,
       const KdtreeNode* caustic_root,
@@ -956,16 +972,20 @@ namespace cuda
       float3 radiance = make_float3( 0.0f, 0.0f, 0.0f );
       float3 ray_direction = outgoing;
       float3 ray_origin = intersection.Position + RayEpsilon * outgoing;
-      float in_refractive_index = materials[intersection.ObjectIndex].RefractiveIndex;
       for (int i = 0; i < MaxDepth; ++i) {
          IntersectionInfo next_intersection;
-         if (!findIntersection(
+         const bool object_hit = findIntersection(
             next_intersection, world_bounds, to_worlds, vertices, normals, indices, vertex_sizes, index_sizes,
             ray_origin, ray_direction, object_num
-         )) break;
-
-         float3 light_color = make_float3( 0.0f, 0.0f, 0.0f );
-         if (hitLight( light_color, ray_origin, ray_direction, lights, light_num )) radiance += light_color * weight;
+         );
+         float3 light_emission;
+         if (lightIsNearest(
+               light_emission, ray_origin, ray_direction, object_hit, next_intersection, lights, light_num
+            )) {
+            radiance += light_emission * weight;
+            break;
+         }
+         if (!object_hit) break;
 
          const Material& m = materials[next_intersection.ObjectIndex];
          if (m.useDiffuse() || m.useSpecular()) {
@@ -980,50 +1000,20 @@ namespace cuda
             ) * weight;
          }
 
-         float fresnel = 1.0f;
-         if (m.useRefractionRay()) {
-            fresnel = getSchlickApproximation(
-               dot( -ray_direction, next_intersection.ShadingNormal ), in_refractive_index, m.RefractiveIndex
-            );
-         }
-
-         const float diffuse_probability = max3( m.Diffuse );
-         const float specular_probability = m.useReflectionRay() ? fresnel * max3( m.Specular ) : 0.0f;
-         const float refractive_probability = m.useRefractionRay() ? (1.0f - fresnel) * max3( m.Transmission ) : 0.0f;
-         const float terminate_probability = max3( m.Emission ) + 0.005f;
-         const float probability_sum =
-            diffuse_probability + specular_probability + refractive_probability + terminate_probability;
-         float r = getRandomValue( state, 0.0f, 1.0f );
-         if (probability_sum > 1.0f) r *= probability_sum;
-
-         if (r < diffuse_probability) {
-            if (m.useDiffuse()) {
-               radiance += computeRadianceWithPhotonMap(
-                  next_intersection, global_root, global_photons, materials, ray_direction, global_root_node, size
-               ) * weight;
-            }
+         if (m.useDiffuse()) {
+            radiance += computeRadianceWithPhotonMap(
+               next_intersection, global_root, global_photons, materials, ray_direction, global_root_node, size
+            ) * weight;
             break;
          }
-         else if (r < diffuse_probability + refractive_probability) {
-            weight *= (1.0f - fresnel) * m.Transmission;
-            ray_direction = getRefractiveDirection(
-               ray_direction, next_intersection.ShadingNormal, in_refractive_index, m.RefractiveIndex
-            );
-         }
-         else if (r < diffuse_probability + specular_probability + refractive_probability) {
-            weight *= fresnel * m.Specular;
-            ray_direction = reflect( ray_direction, next_intersection.ShadingNormal );
-         }
-         else break;
-
+         if (!scatterSpecular( weight, ray_direction, next_intersection, m, state )) break;
          ray_origin = next_intersection.Position + RayEpsilon * ray_direction;
-         in_refractive_index = m.RefractiveIndex;
       }
       return radiance;
    }
 
    __device__
-   float3 estimateRadiance(
+   static float3 estimateRadiance(
       const Photon* global_photons,
       const Photon* caustic_photons,
       const AreaLight* lights,
@@ -1049,13 +1039,15 @@ namespace cuda
    {
       IntersectionInfo intersection;
       float3 radiance = make_float3( 0.0f, 0.0f, 0.0f );
-      if (!findIntersection(
+      const bool object_hit = findIntersection(
          intersection, world_bounds, to_worlds, vertices, normals, indices, vertex_sizes, index_sizes,
          ray_origin, ray_direction, object_num
-      )) return radiance;
-
-      float3 light_color = make_float3( 0.0f, 0.0f, 0.0f );
-      if (hitLight( light_color, ray_origin, ray_direction, lights, light_num )) return light_color;
+      );
+      float3 light_emission;
+      if (lightIsNearest( light_emission, ray_origin, ray_direction, object_hit, intersection, lights, light_num )) {
+         return light_emission;
+      }
+      if (!object_hit) return radiance;
 
       const Material& m = materials[intersection.ObjectIndex];
       if (m.useDiffuse() || m.useSpecular()) {
@@ -1067,8 +1059,7 @@ namespace cuda
 
       float fresnel = 1.0f;
       if (m.useRefractionRay()) {
-         fresnel =
-            getSchlickApproximation( dot( -ray_direction, intersection.ShadingNormal ), 1.0f, m.RefractiveIndex );
+         fresnel = getFresnelReflectance( ray_direction, intersection.ShadingNormal, m.RefractiveIndex );
          if (fresnel < 1.0f) {
             const float3 outgoing =
                getRefractiveDirection( ray_direction, intersection.ShadingNormal, 1.0f, m.RefractiveIndex );
@@ -1081,7 +1072,7 @@ namespace cuda
                   global_root_node, caustic_root_node, light_num, object_num, size
                );
             }
-            radiance += (1.0f - fresnel) * transmissive / static_cast<float>(TransmissiveSampleNum);
+            radiance += (1.0f - fresnel) * m.Transmission * transmissive / static_cast<float>(TransmissiveSampleNum);
          }
       }
       if (m.useReflectionRay()) {
@@ -1090,31 +1081,38 @@ namespace cuda
             intersection, global_root, caustic_root, global_photons, caustic_photons, lights, materials,
             world_bounds, to_worlds, outgoing, vertices, normals, indices, vertex_sizes, index_sizes, state,
             global_root_node, caustic_root_node, light_num, object_num, size
-         ) * fresnel;
+         ) * fresnel * m.Specular;
       }
       if (m.useDiffuse()) {
          float3 indirect = make_float3( 0.0f, 0.0f, 0.0f );
          for (int s = 0; s < IndirectSampleNum; ++s) {
             indirect += computeIndirectIllumination(
-               intersection, global_root, global_photons, lights, materials, world_bounds, to_worlds,
-               vertices, normals, indices, vertex_sizes, index_sizes, state, global_root_node, light_num, object_num, size
+               intersection, global_root, global_photons, materials, world_bounds, to_worlds,
+               vertices, normals, indices, vertex_sizes, index_sizes, state, global_root_node, object_num, size
             );
          }
-         radiance += indirect / static_cast<float>(IndirectSampleNum);
+         radiance += m.Diffuse * indirect / static_cast<float>(IndirectSampleNum);
          if (UseCaustics) {
             radiance += computeRadianceWithPhotonMap(
                intersection, caustic_root, caustic_photons, materials, ray_direction, caustic_root_node, size
             );
          }
-         radiance += computeRadianceWithPhotonMap(
-            intersection, global_root, global_photons, materials, ray_direction, global_root_node, size
-         );
       }
       return radiance;
    }
 
+   // exposure, then Reinhard tone mapping and sRGB encoding, to an 8-bit value
+   __device__
+   static uint8_t toDisplayValue(float linear)
+   {
+      float c = max( linear * Exposure, 0.0f );
+      c = c / (1.0f + c);
+      c = c <= 0.0031308f ? 12.92f * c : 1.055f * pow( c, 1.0f / 2.4f ) - 0.055f;
+      return static_cast<uint8_t>(min( max( c * 255.0f + 0.5f, 0.0f ), 255.0f ));
+   }
+
    __global__
-   void cuRenderScene(
+   static void cuRenderScene(
       uint8_t* image_buffer,
       const Photon* global_photons,
       const Photon* caustic_photons,
@@ -1129,7 +1127,7 @@ namespace cuda
       const int* indices,
       const int* vertex_sizes,
       const int* index_sizes,
-      Mat inverse_view,
+      const Mat& inverse_view,
       int global_root_node,
       int caustic_root_node,
       int width,
@@ -1165,13 +1163,13 @@ namespace cuda
       color /= static_cast<float>(SampleNum);
 
       const int k = (y * width + x) * 3;
-      image_buffer[k + 2] = static_cast<uint8_t>(min( max( color.x * 255.0f, 0.0f ), 255.0f ));
-      image_buffer[k + 1] = static_cast<uint8_t>(min( max( color.y * 255.0f, 0.0f ), 255.0f ));
-      image_buffer[k] = static_cast<uint8_t>(min( max( color.z * 255.0f, 0.0f ), 255.0f ));
+      image_buffer[k + 2] = toDisplayValue( color.x );
+      image_buffer[k + 1] = toDisplayValue( color.y );
+      image_buffer[k] = toDisplayValue( color.z );
    }
 
    PhotonMap::PhotonMap() :
-      Device(), LightNum( 0 ), ObjectNum( 0 ), EmittedGlobalPhotonNum( 0 ), EmittedCausticPhotonNum( 0 ),
+      LightNum( 0 ), ObjectNum( 0 ), EmittedGlobalPhotonNum( 0 ), EmittedCausticPhotonNum( 0 ),
       TotalLightPower( 0.0f ), GlobalPhotonTree( std::make_shared<KdtreeCUDA>( MaxGlobalPhotonNum, 3 ) ),
       CausticPhotonTree( std::make_shared<KdtreeCUDA>( MaxCausticPhotonNum, 3 ) )
    {
@@ -1281,7 +1279,7 @@ namespace cuda
       CHECK_CUDA( cudaMemcpyFromSymbol( &EmittedGlobalPhotonNum, emitted_photon_num, sizeof( int ), 0, cudaMemcpyDeviceToHost ) );
       std::cout << ">> Emitted Global Photon Num: " << EmittedGlobalPhotonNum << "\n";
 
-      cuScalePower<<<block_num, thread_num>>>( Device.GlobalPhotonsPtr, TotalLightPower, MaxGlobalPhotonNum );
+      cuScalePower<<<block_num, thread_num>>>( Device.GlobalPhotonsPtr, MaxGlobalPhotonNum );
       CHECK_KERNEL;
       std::cout << ">> Created Global Photon Map\n";
 
@@ -1293,7 +1291,7 @@ namespace cuda
       GlobalPhotonTree->create();
       std::cout << ">> Built Global Photon Map\n";
 
-      if (!UseCaustics) return;
+      if constexpr (!UseCaustics) return;
 
       std::cout << ">> Create Caustic Photon Map ...\n";
       CHECK_CUDA(
@@ -1314,7 +1312,7 @@ namespace cuda
       );
       std::cout << ">> Emitted Caustic Photon Num: " << EmittedCausticPhotonNum << "\n";
 
-      cuScalePower<<<block_num, thread_num>>>( Device.CausticPhotonsPtr, TotalLightPower, MaxCausticPhotonNum );
+      cuScalePower<<<block_num, thread_num>>>( Device.CausticPhotonsPtr, MaxCausticPhotonNum );
       CHECK_KERNEL;
       std::cout << ">> Created Caustic Photon Map\n";
 
@@ -1349,28 +1347,23 @@ namespace cuda
 		return view;
    }
 
-   void PhotonMap::visualizeGlobalPhotonMap(int width, int height)
+   void PhotonMap::visualizeGlobalPhotonMap(int width, int height) const
    {
       std::cout << ">> Visualize Global Photon Map ...\n";
       uint8_t* image_buffer_ptr = nullptr;
       const size_t buffer_size = sizeof( uint8_t ) * width * height * 3;
       CHECK_CUDA( cudaMalloc( reinterpret_cast<void**>(&image_buffer_ptr), buffer_size ) );
-#if 1
+
       constexpr dim3 block(32, 32);
-      const dim3 grid(divideUp( width, static_cast<int>(block.x) ), divideUp( height, static_cast<int>(block.y) ));
+      const dim3 grid(divideUp( width, block.x ), divideUp( height, block.y ));
       cuVisualizePhotonMap<<<grid, block>>>(
          image_buffer_ptr,
          Device.GlobalPhotonsPtr, GlobalPhotonTree->getRoot(),
          Device.WorldBoundsPtr, Device.ToWorldsPtr,
          Device.VertexPtr, Device.NormalPtr, Device.IndexPtr, Device.VertexSizesPtr, Device.IndexSizesPtr,
          InverseViewMatrix, GlobalPhotonTree->getRootNode(),
-         width, height, ObjectNum, EmittedGlobalPhotonNum, MaxGlobalPhotonNum
+         width, height, ObjectNum, MaxGlobalPhotonNum
       );
-#else
-      cuVisualizeAllPhotons<<<128, 512>>>(
-         image_buffer_ptr, Device.GlobalPhotonsPtr, ViewMatrix, width, height, MaxGlobalPhotonNum
-      );
-#endif
       CHECK_KERNEL;
       CHECK_CUDA( cudaDeviceSynchronize() );
 
@@ -1394,22 +1387,17 @@ namespace cuda
       uint8_t* image_buffer_ptr = nullptr;
       const size_t buffer_size = sizeof( uint8_t ) * width * height * 3;
       CHECK_CUDA( cudaMalloc( reinterpret_cast<void**>(&image_buffer_ptr), buffer_size ) );
-#if 1
+
       constexpr dim3 block(32, 32);
-      const dim3 grid(divideUp( width, static_cast<int>(block.x) ), divideUp( height, static_cast<int>(block.y) ));
+      const dim3 grid(divideUp( width, block.x ), divideUp( height, block.y ));
       cuVisualizePhotonMap<<<grid, block>>>(
          image_buffer_ptr,
          Device.CausticPhotonsPtr, CausticPhotonTree->getRoot(),
          Device.WorldBoundsPtr, Device.ToWorldsPtr,
          Device.VertexPtr, Device.NormalPtr, Device.IndexPtr, Device.VertexSizesPtr, Device.IndexSizesPtr,
          InverseViewMatrix, CausticPhotonTree->getRootNode(),
-         width, height, ObjectNum, EmittedCausticPhotonNum, MaxCausticPhotonNum
+         width, height, ObjectNum, MaxCausticPhotonNum
       );
-#else
-      cuVisualizeAllPhotons<<<128, 512>>>(
-         image_buffer_ptr, Device.CausticPhotonsPtr, ViewMatrix, width, height, MaxCausticPhotonNum
-      );
-#endif
       CHECK_KERNEL;
       CHECK_CUDA( cudaDeviceSynchronize() );
 
@@ -1439,7 +1427,7 @@ namespace cuda
       sequence.generate( seed.begin(), seed.end() );
 
       constexpr dim3 block(16, 16);
-      const dim3 grid(divideUp( width, static_cast<int>(block.x) ), divideUp( height, static_cast<int>(block.y) ));
+      const dim3 grid(divideUp( width, block.x ), divideUp( height, block.y ));
       cuRenderScene<<<grid, block>>>(
          image_buffer_ptr,
          Device.GlobalPhotonsPtr, Device.CausticPhotonsPtr, GlobalPhotonTree->getRoot(), CausticPhotonTree->getRoot(),
@@ -1727,4 +1715,3 @@ namespace cuda
       LightNum = static_cast<int>(AreaLights.size());
    }
 }
-#endif

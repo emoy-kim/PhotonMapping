@@ -1,22 +1,28 @@
 #include "cuda/kdtree.cuh"
+#include <algorithm>
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <iomanip>
+#include <iostream>
+#include <limits>
 
-#ifdef USE_CUDA
 namespace cuda
 {
    __host__ __device__
-   inline int divideUp(int a, int b)
+   static int divideUp(int a, int b)
    {
       return (a + b - 1) / b;
    }
 
    __host__ __device__
-   inline int getSampleNum(int x)
+   static int getSampleNum(int x)
    {
       return divideUp( x, SampleStride );
    }
 
    __device__
-   static inline int getNextPowerOfTwo(int x)
+   static int getNextPowerOfTwo(int x)
    {
       constexpr int bits = sizeof( int ) * 8;
       return 1 << (bits - __clz( x - 1 ));
@@ -54,7 +60,7 @@ namespace cuda
    }
 
    __global__
-   void cuInitialize(KdtreeNode* root, int size)
+   static void cuInitialize(KdtreeNode* root, int size)
    {
       const auto index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
       const auto step = static_cast<int>(blockDim.x * gridDim.x);
@@ -67,7 +73,7 @@ namespace cuda
    }
 
    __global__
-   void cuInitializeReference(int* reference, int size)
+   static void cuInitializeReference(int* reference, int size)
    {
       const auto index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
       const auto step = static_cast<int>(blockDim.x * gridDim.x);
@@ -89,7 +95,7 @@ namespace cuda
    }
 
    __global__
-   void cuCopyCoordinates(
+   static void cuCopyCoordinates(
       node_type* target,
       const int* reference,
       const node_type* coordinates,
@@ -106,7 +112,7 @@ namespace cuda
    }
 
    __device__
-   node_type compareSuperKey(const node_type* a, const node_type* b, int axis, int dim)
+   static node_type compareSuperKey(const node_type* a, const node_type* b, int axis, int dim)
    {
       node_type difference = a[axis] - b[axis];
       for (int i = 1; difference == 0 && i < dim; ++i) {
@@ -118,19 +124,7 @@ namespace cuda
    }
 
    __device__
-   node_type compareSuperKey(const node_type* a, const node_type* b, node_type delta, int axis, int dim)
-   {
-      node_type difference = a[axis] - (b[axis] + delta);
-      for (int i = 1; difference == 0 && i < dim; ++i) {
-         int r = i + axis;
-         r = r < dim ? r : r - dim;
-         difference = a[r] - (b[r] + delta);
-      }
-      return difference;
-   }
-
-   __device__
-   node_type compareSuperKey(
+   static node_type compareSuperKey(
       node_type front_a,
       node_type front_b,
       const node_type* a,
@@ -149,7 +143,7 @@ namespace cuda
    }
 
    __device__
-   int search(
+   static int search(
       int r,
       node_type v,
       const int* reference,
@@ -181,13 +175,12 @@ namespace cuda
    }
 
    __global__
-   void cuSortByBlock(
+   static void cuSortByBlock(
       int* target_reference,
       node_type* target_buffer,
       const int* source_reference,
       const node_type* source_buffer,
       const node_type* coordinates,
-      int size,
       int axis,
       int dim
    )
@@ -247,7 +240,7 @@ namespace cuda
    }
 
    __global__
-   void cuSortLastBlock(
+   static void cuSortLastBlock(
       int* target_reference,
       node_type* target_buffer,
       const int* source_reference,
@@ -287,11 +280,11 @@ namespace cuda
    }
 
    __global__
-   void cuGenerateSampleRanks(
+   static void cuGenerateSampleRanks(
       int* left_ranks,
       int* right_ranks,
       int* reference,
-      node_type* buffer,
+      const node_type* buffer,
       const node_type* coordinates,
       int sorted_size,
       int size,
@@ -333,7 +326,7 @@ namespace cuda
    }
 
    __global__
-   void cuMergeRanksAndIndices(int* limits, const int* ranks, int sorted_size, int size, int total_thread_num)
+   static void cuMergeRanksAndIndices(int* limits, const int* ranks, int sorted_size, int size, int total_thread_num)
    {
       const auto index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
       if (index >= total_thread_num) return;
@@ -370,7 +363,7 @@ namespace cuda
    }
 
    __device__
-   void merge(
+   static void merge(
       int* reference,
       node_type* buffer,
       const node_type* coordinates,
@@ -416,7 +409,7 @@ namespace cuda
    }
 
    __global__
-   void cuMergeReferences(
+   static void cuMergeReferences(
       int* target_reference,
       node_type* target_buffer,
       const int* source_reference,
@@ -525,7 +518,7 @@ namespace cuda
       if (block_num > 0) {
          cuSortByBlock<<<block_num, SharedSize / 2, 0, Device.Stream>>>(
             in_reference, in_buffer,
-            Device.Reference[axis], Device.Buffer[axis], Device.CoordinatesDevicePtr, TupleNum, axis, Dim
+            Device.Reference[axis], Device.Buffer[axis], Device.CoordinatesDevicePtr, axis, Dim
          );
          CHECK_KERNEL;
       }
@@ -615,7 +608,7 @@ namespace cuda
    __device__ int removal_error;
 
    __global__
-   void cuRemoveDuplicates(
+   static void cuRemoveDuplicates(
       int* unique_num_in_warp,
       int* target_reference,
       node_type* target_buffer,
@@ -732,7 +725,7 @@ namespace cuda
    }
 
    __global__
-   void cuRemoveGaps(
+   static void cuRemoveGaps(
       int* target_reference,
       node_type* target_buffer,
       const int* source_reference,
@@ -852,7 +845,7 @@ namespace cuda
    }
 
    __device__
-   void partition(
+   static void partition(
       int* target_left_reference,
       int* target_right_reference,
       int* left_child_num_in_warp,
@@ -938,7 +931,7 @@ namespace cuda
    }
 
    __global__
-   void cuPartition(
+   static void cuPartition(
       KdtreeNode* root,
       int* left_child_num_in_warp,
       int* right_child_num_in_warp,
@@ -992,7 +985,7 @@ namespace cuda
    }
 
    __global__
-   void cuRemovePartitionGaps(
+   static void cuRemovePartitionGaps(
       int* target_reference,
       const int* source_left_reference,
       const int* source_right_reference,
@@ -1048,7 +1041,7 @@ namespace cuda
    }
 
    __global__
-   void cuPartition(
+   static void cuPartition(
       KdtreeNode* root,
       int* target_reference,
       int* mid_references,
@@ -1104,7 +1097,7 @@ namespace cuda
    }
 
    __global__
-   void cuCopyReference(int* target_reference, const int* source_reference, int size)
+   static void cuCopyReference(int* target_reference, const int* source_reference, int size)
    {
       const auto index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
       const auto step = static_cast<int>(blockDim.x * gridDim.x);
@@ -1172,7 +1165,7 @@ namespace cuda
    }
 
    __global__
-   void cuPartitionFinal(
+   static void cuPartitionFinal(
       KdtreeNode* root,
       int* mid_references,
       const int* last_mid_references,
@@ -1281,7 +1274,7 @@ namespace cuda
    __device__ int verify_error;
 
    __global__
-   void cuVerify(
+   static void cuVerify(
       int* node_sums,
       int* next_child,
       const int* child,
@@ -1349,7 +1342,7 @@ namespace cuda
    }
 
    __global__
-   void cuSumNodeNum(int* node_sums)
+   static void cuSumNodeNum(int* node_sums)
    {
       __shared__ int sums[SharedSize];
 
@@ -1503,4 +1496,3 @@ namespace cuda
       return Device.CoordinatesDevicePtr;
    }
 }
-#endif

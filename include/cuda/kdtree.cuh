@@ -1,15 +1,9 @@
 #pragma once
 
-#ifdef USE_CUDA
-#include <iostream>
-#include <iomanip>
-#include <cassert>
 #include <sstream>
-#include <list>
+#include <stdexcept>
 #include <array>
 #include <vector>
-#include <algorithm>
-#include <chrono>
 #include <cuda_runtime.h>
 
 #define CHECK_CUDA(cu_result) \
@@ -96,7 +90,7 @@ namespace cuda
          std::array<int*, 2> MidReferences;
 
          CUDADevice() :
-            ID( -1 ), TupleNum( 0 ), RootNode( -1 ), Sort(), Root( nullptr ), Stream( nullptr ),
+            ID( -1 ), TupleNum( 0 ), RootNode( -1 ), Root( nullptr ), Stream( nullptr ),
             CoordinatesDevicePtr( nullptr ), LeftChildNumInWarp( nullptr ), RightChildNumInWarp( nullptr ),
             NodeSums( nullptr ), MidReferences{} {}
       };
@@ -116,4 +110,3 @@ namespace cuda
       [[nodiscard]] int verify();
    };
 }
-#endif

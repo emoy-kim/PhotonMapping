@@ -1,14 +1,13 @@
 #pragma once
 
-#ifdef USE_CUDA
-#include <regex>
-#include <random>
-#include <fstream>
-#include <filesystem>
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <memory>
+#include <string>
+#include <tuple>
+#include <vector>
 #include "cuda/kdtree.cuh"
-#include <curand_kernel.h>
-#include <math_constants.h>
-#include <FreeImage.h>
 
 namespace cuda
 {
@@ -22,7 +21,7 @@ namespace cuda
    static constexpr int MaxCausticPhotonNum = 1'048'576;
    static constexpr float RayEpsilon = 1e-3f;
    static constexpr float FocalLength = 1.2f;
-   static constexpr float LightFalloffRadiusSquared = 1.1f * 1.1f;
+   static constexpr float Exposure = 100.0f;
 
    struct Mat
    {
@@ -296,10 +295,10 @@ namespace cuda
       PhotonMap();
       ~PhotonMap();
 
-      void setObjects(const std::vector<std::tuple<std::string, std::string, cuda::Mat>>& objects);
-      void setLights(const std::vector<std::tuple<std::string, std::string, cuda::Mat>>& lights);
+      void setObjects(const std::vector<std::tuple<std::string, std::string, Mat>>& objects);
+      void setLights(const std::vector<std::tuple<std::string, std::string, Mat>>& lights);
       void createPhotonMap();
-      void visualizeGlobalPhotonMap(int width, int height);
+      void visualizeGlobalPhotonMap(int width, int height) const;
       void visualizeCausticPhotonMap(int width, int height);
       void render(int width, int height);
 
@@ -366,4 +365,3 @@ namespace cuda
       [[nodiscard]] static Material getMaterial(const std::string& mtl_file_path);
    };
 }
-#endif
