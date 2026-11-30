@@ -11,5 +11,4 @@
   * The number of global photons: **1,048,576**
   * The number of caustic photons: **1,048,576**
 
-![cornell_box](https://github.com/emoy-kim/PhotonMapping/assets/17864157/3ce820be-deec-45d3-8675-ad54fd828624)
-
+![cornell_box](https://github.com/user-attachments/assets/3c97e43d-e724-4895-8e77-4614bada59b4)
